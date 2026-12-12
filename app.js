@@ -11,6 +11,7 @@ const cropOverlay = document.getElementById('crop-overlay');
 const cropCanvas = document.getElementById('crop-canvas');
 const cropCtx = cropCanvas.getContext('2d');
 const instructions = document.getElementById('instructions');
+const toleranceInput = document.getElementById('crop-tolerance');
 
 // ─── Scene ───
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, logarithmicDepthBuffer: true });
@@ -39,60 +40,89 @@ dirLight.position.set(0.5, 1, 0.8);
 scene.add(dirLight);
 let lightsOn = true;
 
-// ─── Load model ───
-let controllerMesh = null; // primary mesh for DecalGeometry
-let controllerMeshes = []; // all meshes for raycasting
-const loader = new GLTFLoader();
-const modelPath = 'models/sony_ps5_dualsense_controller(1)/scene.gltf';
-loader.load(modelPath, (gltf) => {
-  const model = gltf.scene;
-
-  // Normalize model size and center it
-  const box = new THREE.Box3().setFromObject(model);
-  const size = box.getSize(new THREE.Vector3());
-  const maxDim = Math.max(size.x, size.y, size.z);
-  const targetSize = 0.2;
-  model.scale.multiplyScalar(targetSize / maxDim);
-  box.setFromObject(model);
-  model.position.sub(box.getCenter(new THREE.Vector3()));
-
-  scene.add(model);
-
-  // Collect all meshes for raycasting
-  const allMeshes = [];
-  model.traverse((child) => {
-    if (child.isMesh) allMeshes.push(child);
-  });
-  controllerMeshes = allMeshes;
-
-  // Build color picker sidebar
-  buildColorPickers(allMeshes);
-
-  showStatus('Model loaded');
-}, undefined, (err) => {
-  showStatus('Failed to load model');
-  console.error(err);
-});
-
 // ─── Status helper ───
-let statusEl = document.createElement('div');
+const statusEl = document.createElement('div');
 statusEl.id = 'status';
 document.body.appendChild(statusEl);
 let statusTimer;
-function showStatus(msg) {
+let stickyStatus = null; // message shown again once a temporary one fades
+function showStatus(msg, { sticky = false, error = false } = {}) {
+  if (sticky) stickyStatus = msg;
   statusEl.textContent = msg;
+  statusEl.classList.toggle('error', error);
   statusEl.style.opacity = '1';
   clearTimeout(statusTimer);
-  statusTimer = setTimeout(() => { statusEl.style.opacity = '0'; }, 2500);
+  if (sticky) return;
+  statusTimer = setTimeout(() => {
+    if (stickyStatus) {
+      statusEl.textContent = stickyStatus;
+      statusEl.classList.remove('error');
+    } else {
+      statusEl.style.opacity = '0';
+    }
+  }, 2500);
 }
+function clearSticky() {
+  stickyStatus = null;
+  statusEl.style.opacity = '0';
+}
+
+// Let the browser paint (e.g. a status message) before doing blocking work.
+const nextPaint = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+
+// ─── Load model ───
+let model = null;
+let controllerMeshes = []; // all meshes for raycasting
+const loader = new GLTFLoader();
+const modelPath = 'models/sony_ps5_dualsense_controller(1)/scene.gltf';
+
+function loadModel(url, label) {
+  showStatus('Loading model…', { sticky: true });
+  loader.load(url, (gltf) => {
+    // Replacing the model: decals are projected onto the old meshes, so drop them.
+    if (model) {
+      clearAllDecals();
+      scene.remove(model);
+    }
+    model = gltf.scene;
+
+    // Normalize model size and center it
+    const box = new THREE.Box3().setFromObject(model);
+    const size = box.getSize(new THREE.Vector3());
+    const maxDim = Math.max(size.x, size.y, size.z);
+    const targetSize = 0.2;
+    model.scale.multiplyScalar(targetSize / maxDim);
+    box.setFromObject(model);
+    model.position.sub(box.getCenter(new THREE.Vector3()));
+
+    scene.add(model);
+    model.updateMatrixWorld(true);
+
+    const allMeshes = [];
+    model.traverse((child) => {
+      if (child.isMesh) allMeshes.push(child);
+    });
+    controllerMeshes = allMeshes;
+
+    buildColorPickers(allMeshes);
+    clearSticky();
+    showStatus('Model loaded');
+  }, undefined, (err) => {
+    console.error(err);
+    showStatus(`Couldn't load ${label}. Drop a .glb controller model onto the page to load one.`, { sticky: true, error: true });
+  });
+}
+loadModel(modelPath, modelPath);
 
 // ─── Sidebar toggle ───
 const sidebar = document.getElementById('sidebar');
 const sidebarToggle = document.getElementById('sidebar-toggle');
-sidebarToggle.addEventListener('click', () => {
-  sidebar.classList.toggle('open');
-  sidebarToggle.textContent = sidebar.classList.contains('open') ? '▶ Colors' : '◀ Colors';
-});
+function setSidebarOpen(open) {
+  sidebar.classList.toggle('open', open);
+  sidebarToggle.textContent = open ? '◀ Colors & Layers' : '▶ Colors & Layers';
+}
+sidebarToggle.addEventListener('click', () => setSidebarOpen(!sidebar.classList.contains('open')));
+setSidebarOpen(false);
 
 // ─── Section Color Picker ───
 const sectionMap = {
@@ -132,6 +162,8 @@ function buildColorPickers(meshes) {
         m.material = m.material.clone();
       }
     });
+    // Start the picker at the section's real colour, not always white.
+    const originalHex = '#' + targets[0]._originalMaterial.color.getHexString();
 
     const row = document.createElement('div');
     row.className = 'color-row';
@@ -139,23 +171,30 @@ function buildColorPickers(meshes) {
     lbl.textContent = label;
     const input = document.createElement('input');
     input.type = 'color';
-    input.value = '#ffffff';
-    input.addEventListener('input', () => {
-      const isWhite = input.value === '#ffffff';
+    input.value = originalHex;
+    const reset = document.createElement('button');
+    reset.className = 'color-reset';
+    reset.textContent = '↺';
+    reset.title = 'Reset to original';
+
+    const apply = () => {
+      const isOriginal = input.value.toLowerCase() === originalHex.toLowerCase();
       targets.forEach(m => {
         m.material.color.set(input.value);
         // When tinting, remove the base color map so the color isn't
-        // multiplied against a dark texture. Restore it on reset to white.
-        if (isWhite) {
-          m.material.map = m._originalMaterial.map;
-        } else {
-          m.material.map = null;
-        }
+        // multiplied against a dark texture. Restore it at the original colour.
+        m.material.map = isOriginal ? m._originalMaterial.map : null;
         m.material.needsUpdate = true;
       });
-    });
+      reset.disabled = isOriginal;
+    };
+    input.addEventListener('input', apply);
+    reset.addEventListener('click', () => { input.value = originalHex; apply(); });
+    reset.disabled = true;
+
     row.appendChild(lbl);
     row.appendChild(input);
+    row.appendChild(reset);
     container.appendChild(row);
   }
 }
@@ -176,6 +215,8 @@ function animate() {
 animate();
 
 // ─── Toolbar ───
+document.getElementById('btn-import').addEventListener('click', () => fileInput.click());
+
 document.getElementById('btn-light').addEventListener('click', () => {
   lightsOn = !lightsOn;
   ambientLight.intensity = lightsOn ? 0.6 : 0.15;
@@ -191,61 +232,89 @@ document.getElementById('btn-reset').addEventListener('click', () => {
 });
 
 document.getElementById('btn-clear').addEventListener('click', () => {
-  decals.forEach(d => scene.remove(d.mesh));
-  decals = [];
-  selectedDecal = null;
-  refreshLayersPanel();
+  if (decals.length === 0) return;
+  if (!confirm(`Remove all ${decals.length} decal(s)? This can't be undone.`)) return;
+  clearAllDecals();
   showStatus('Decals cleared');
 });
 
-// ─── Instructions ───
-if (!localStorage.getItem('3dricer-visited')) {
-  instructions.classList.remove('hidden');
-} else {
-  instructions.classList.add('hidden');
-}
-document.getElementById('btn-dismiss').addEventListener('click', () => {
-  instructions.classList.add('hidden');
-  localStorage.setItem('3dricer-visited', '1');
+// Warn before closing/reloading the tab with work on it (nothing is saved).
+window.addEventListener('beforeunload', (e) => {
+  if (decals.length > 0) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
 });
 
-// ═══════════════════════════════════════════════
-// IMAGE IMPORT
-// ═══════════════════════════════════════════════
-let pendingImage = null; // HTMLImageElement waiting to be cropped
+// ─── Instructions ───
+function dismissInstructions() {
+  instructions.classList.add('hidden');
+  localStorage.setItem('3dricer-visited', '1');
+}
+instructions.classList.toggle('hidden', !!localStorage.getItem('3dricer-visited'));
+document.getElementById('btn-dismiss').addEventListener('click', dismissInstructions);
+document.getElementById('btn-help').addEventListener('click', () => instructions.classList.remove('hidden'));
 
-function handleImageFile(file) {
-  if (!file || !file.type.startsWith('image/')) return;
+// ═══════════════════════════════════════════════
+// IMPORT (images → crop UI, .glb/.gltf → model)
+// ═══════════════════════════════════════════════
+function isModelFile(file) {
+  return /\.(glb|gltf)$/i.test(file.name || '');
+}
+
+function handleFile(file) {
+  if (!file) return;
+  if (isModelFile(file)) {
+    const url = URL.createObjectURL(file);
+    loadModel(url, file.name);
+    return;
+  }
+  if (!file.type.startsWith('image/')) {
+    showStatus('Not an image or .glb model', { error: true });
+    return;
+  }
+  if (!cropOverlay.classList.contains('hidden')) {
+    showStatus('Finish or cancel the current image first');
+    return;
+  }
   const reader = new FileReader();
   reader.onload = (e) => {
     const img = new Image();
     img.onload = () => openCropUI(img);
+    img.onerror = () => showStatus("Couldn't read that image", { error: true });
     img.src = e.target.result;
   };
   reader.readAsDataURL(file);
 }
 
-// Drag & drop
-['dragenter', 'dragover'].forEach(evt => {
-  document.addEventListener(evt, (e) => { e.preventDefault(); dropzone.classList.add('active'); });
+// Drag & drop — only react to files being dragged in (not e.g. layer reordering).
+const draggingFiles = (e) => Array.from(e.dataTransfer?.types || []).includes('Files');
+let dragDepth = 0;
+document.addEventListener('dragenter', (e) => {
+  if (!draggingFiles(e)) return;
+  e.preventDefault();
+  dragDepth++;
+  dropzone.classList.add('active');
 });
-['dragleave', 'drop'].forEach(evt => {
-  document.addEventListener(evt, () => { dropzone.classList.remove('active'); });
+document.addEventListener('dragover', (e) => {
+  if (!draggingFiles(e)) return;
+  e.preventDefault();
+});
+document.addEventListener('dragleave', (e) => {
+  if (!draggingFiles(e)) return;
+  dragDepth = Math.max(0, dragDepth - 1);
+  if (dragDepth === 0) dropzone.classList.remove('active');
 });
 document.addEventListener('drop', (e) => {
+  dragDepth = 0;
+  dropzone.classList.remove('active');
+  if (!draggingFiles(e)) return;
   e.preventDefault();
-  const file = e.dataTransfer.files[0];
-  handleImageFile(file);
+  handleFile(e.dataTransfer.files[0]);
 });
 
-// Click to browse
-canvas.addEventListener('click', (e) => {
-  // Only open file browser if we're not placing a decal and not interacting with decals
-  if (pendingImage || placingTexture) return;
-});
-dropzone.addEventListener('click', () => fileInput.click());
 fileInput.addEventListener('change', () => {
-  if (fileInput.files[0]) handleImageFile(fileInput.files[0]);
+  if (fileInput.files[0]) handleFile(fileInput.files[0]);
   fileInput.value = '';
 });
 
@@ -255,7 +324,7 @@ document.addEventListener('paste', (e) => {
   if (!items) return;
   for (const item of items) {
     if (item.type.startsWith('image/')) {
-      handleImageFile(item.getAsFile());
+      handleFile(item.getAsFile());
       return;
     }
   }
@@ -275,6 +344,7 @@ let cropWorkCtx = null;
 let wandUndoStack = [];   // ImageData snapshots before each wand op
 let wandRedoStack = [];
 let lastWandClick = null;  // { x, y } for live tolerance replay
+const WAND_HISTORY_BYTES = 256 * 1024 * 1024; // cap undo memory
 
 function openCropUI(img) {
   cropImg = img;
@@ -284,16 +354,16 @@ function openCropUI(img) {
   // Size canvas to fit image within viewport
   const maxW = window.innerWidth * 0.8;
   const maxH = window.innerHeight * 0.7;
-  let scale = Math.min(maxW / img.width, maxH / img.height, 1);
-  cropCanvas.width = img.width * scale;
-  cropCanvas.height = img.height * scale;
-  cropCanvas._scale = scale;
+  const scale = Math.min(maxW / img.width, maxH / img.height, 1);
+  cropCanvas.width = Math.max(1, Math.round(img.width * scale));
+  cropCanvas.height = Math.max(1, Math.round(img.height * scale));
+  cropCanvas._scale = cropCanvas.width / img.width;
 
   // Init full-res work canvas for wand transparency
   cropWorkCanvas = document.createElement('canvas');
   cropWorkCanvas.width = img.width;
   cropWorkCanvas.height = img.height;
-  cropWorkCtx = cropWorkCanvas.getContext('2d');
+  cropWorkCtx = cropWorkCanvas.getContext('2d', { willReadFrequently: true });
   cropWorkCtx.drawImage(img, 0, 0);
 
   // Reset wand state
@@ -310,6 +380,17 @@ function openCropUI(img) {
   // Default crop: full image (crop is opt-in)
   cropRect = { x: 0, y: 0, w: img.width, h: img.height };
   drawCrop();
+}
+
+function closeCropUI() {
+  cropOverlay.classList.add('hidden');
+  controls.enabled = true;
+  cropDragging = false;
+  cropWorkCanvas = null;
+  cropWorkCtx = null;
+  wandUndoStack = [];
+  wandRedoStack = [];
+  lastWandClick = null;
 }
 
 function drawCrop() {
@@ -366,11 +447,25 @@ function drawCheckerboard(ctx, w, h) {
   }
 }
 
+// Mouse position in full-resolution image pixels. Uses the canvas's on-screen
+// size, so it stays right if CSS shrinks the canvas (e.g. window resized).
+function cropPointer(e) {
+  const rect = cropCanvas.getBoundingClientRect();
+  const x = e.clientX - rect.left - cropCanvas.clientLeft;
+  const y = e.clientY - rect.top - cropCanvas.clientTop;
+  return {
+    x: x * (cropImg.width / cropCanvas.clientWidth),
+    y: y * (cropImg.height / cropCanvas.clientHeight),
+  };
+}
+
 // ─── Crop Toggle ───
 document.getElementById('crop-toggle').addEventListener('click', () => {
   cropActive = !cropActive;
   document.getElementById('crop-toggle').classList.toggle('active', cropActive);
   if (cropActive) {
+    // Turning crop on switches the wand off, so clicks on the image do what you expect.
+    setWandActive(false);
     // Initialize crop to center 80% when first activated
     const margin = 0.1;
     cropRect = {
@@ -387,12 +482,13 @@ document.getElementById('crop-toggle').addEventListener('click', () => {
 });
 
 // ─── Magic Wand ───
-document.getElementById('crop-wand').addEventListener('click', () => {
-  wandActive = !wandActive;
+function setWandActive(on) {
+  wandActive = on;
   document.getElementById('crop-wand').classList.toggle('active', wandActive);
   document.getElementById('crop-tolerance-label').classList.toggle('hidden', !wandActive);
   cropCanvas.classList.toggle('wand-active', wandActive);
-});
+}
+document.getElementById('crop-wand').addEventListener('click', () => setWandActive(!wandActive));
 
 function floodFill(imageData, startX, startY, tolerance) {
   const { width, height, data } = imageData;
@@ -408,105 +504,92 @@ function floodFill(imageData, startX, startY, tolerance) {
     if (x < 0 || x >= width || y < 0 || y >= height) continue;
     const pi = y * width + x;
     if (visited[pi]) continue;
+    visited[pi] = 1;
     const i = pi * 4;
     const dr = data[i] - seedR, dg = data[i + 1] - seedG, db = data[i + 2] - seedB;
     const dist = Math.sqrt(dr * dr + dg * dg + db * db);
     if (dist > tol) continue;
-    visited[pi] = 1;
     data[i + 3] = 0;
     stack.push(x + 1, y, x - 1, y, x, y + 1, x, y - 1);
   }
 }
 
-function applyWandAt(x, y, tolerance) {
-  if (!cropWorkCanvas || x < 0 || x >= cropWorkCanvas.width || y < 0 || y >= cropWorkCanvas.height) return;
-  const imgData = cropWorkCtx.getImageData(0, 0, cropWorkCanvas.width, cropWorkCanvas.height);
-  floodFill(imgData, x, y, tolerance);
-  cropWorkCtx.putImageData(imgData, 0, 0);
-  drawCrop();
+function snapshot() {
+  return cropWorkCtx.getImageData(0, 0, cropWorkCanvas.width, cropWorkCanvas.height);
+}
+
+function pushWandUndo(state) {
+  wandUndoStack.push(state);
+  // Each snapshot is a full-resolution copy; keep total history bounded.
+  const maxEntries = Math.max(3, Math.floor(WAND_HISTORY_BYTES / state.data.byteLength));
+  while (wandUndoStack.length > maxEntries) wandUndoStack.shift();
 }
 
 // Undo/redo for wand operations
 function wandUndo() {
   if (wandUndoStack.length === 0) return;
-  // Save current state to redo
-  wandRedoStack.push(cropWorkCtx.getImageData(0, 0, cropWorkCanvas.width, cropWorkCanvas.height));
-  // Restore previous state
+  wandRedoStack.push(snapshot());
   cropWorkCtx.putImageData(wandUndoStack.pop(), 0, 0);
+  // The tolerance slider re-runs "the last click"; after undo/redo that click
+  // no longer matches the top of the undo stack, so stop replaying it.
+  lastWandClick = null;
   drawCrop();
   showStatus('Undo');
 }
 
 function wandRedo() {
   if (wandRedoStack.length === 0) return;
-  // Save current state to undo
-  wandUndoStack.push(cropWorkCtx.getImageData(0, 0, cropWorkCanvas.width, cropWorkCanvas.height));
-  // Restore redo state
+  pushWandUndo(snapshot());
   cropWorkCtx.putImageData(wandRedoStack.pop(), 0, 0);
+  lastWandClick = null;
   drawCrop();
   showStatus('Redo');
 }
 
 // Live tolerance: when slider changes, undo the last wand op and redo it with new tolerance
-document.getElementById('crop-tolerance').addEventListener('input', (e) => {
+toleranceInput.addEventListener('input', (e) => {
   document.getElementById('crop-tolerance-val').textContent = e.target.value;
   if (!lastWandClick || wandUndoStack.length === 0) return;
   // Restore state from before the last click, then re-apply with new tolerance
   const beforeLast = wandUndoStack[wandUndoStack.length - 1];
   cropWorkCtx.putImageData(beforeLast, 0, 0);
-  // Re-run flood fill from same point with new tolerance (don't push new undo — we're replacing)
   const tolerance = parseInt(e.target.value, 10);
-  const imgData = cropWorkCtx.getImageData(0, 0, cropWorkCanvas.width, cropWorkCanvas.height);
+  const imgData = snapshot();
   floodFill(imgData, lastWandClick.x, lastWandClick.y, tolerance);
   cropWorkCtx.putImageData(imgData, 0, 0);
   wandRedoStack = [];
   drawCrop();
 });
 
-// Ctrl+Z / Ctrl+Shift+Z while crop overlay is open
-document.addEventListener('keydown', (e) => {
-  if (cropOverlay.classList.contains('hidden')) return;
-  if (e.key === 'z' && (e.ctrlKey || e.metaKey) && !e.shiftKey) {
-    e.preventDefault();
-    wandUndo();
-  } else if (
-    ((e.key === 'z' || e.key === 'Z') && (e.ctrlKey || e.metaKey) && e.shiftKey) ||
-    (e.key === 'y' && (e.ctrlKey || e.metaKey))
-  ) {
-    e.preventDefault();
-    wandRedo();
-  }
-});
-
 let cropHandle = null;
 
 cropCanvas.addEventListener('mousedown', (e) => {
+  if (e.button !== 0) return;
+  const p = cropPointer(e);
+
   if (wandActive && cropWorkCanvas) {
-    const rect = cropCanvas.getBoundingClientRect();
-    const s = cropCanvas._scale;
-    const fx = Math.floor((e.clientX - rect.left) / s);
-    const fy = Math.floor((e.clientY - rect.top) / s);
+    const fx = Math.floor(p.x);
+    const fy = Math.floor(p.y);
     if (fx >= 0 && fx < cropWorkCanvas.width && fy >= 0 && fy < cropWorkCanvas.height) {
-      // Save state for undo before applying
-      wandUndoStack.push(cropWorkCtx.getImageData(0, 0, cropWorkCanvas.width, cropWorkCanvas.height));
+      const before = snapshot();
+      pushWandUndo(before);
       wandRedoStack = [];
       lastWandClick = { x: fx, y: fy };
-      const tolerance = parseInt(document.getElementById('crop-tolerance').value, 10);
-      applyWandAt(fx, fy, tolerance);
-      showStatus('Background removed (Ctrl+Z to undo)');
+      const imgData = snapshot();
+      floodFill(imgData, fx, fy, parseInt(toleranceInput.value, 10));
+      cropWorkCtx.putImageData(imgData, 0, 0);
+      drawCrop();
+      showStatus('Background removed (Ctrl+Z to undo, slider adjusts)');
     }
     return;
   }
 
   // Only allow crop interaction when crop mode is active
   if (!cropActive) return;
+  e.preventDefault();
 
-  const rect = cropCanvas.getBoundingClientRect();
+  const mx = p.x, my = p.y;
   const s = cropCanvas._scale;
-  const mx = (e.clientX - rect.left) / s;
-  const my = (e.clientY - rect.top) / s;
-  cropStart = { x: mx, y: my, rect: { ...cropRect } };
-
   const threshold = 12 / s;
   const r = cropRect;
   if (Math.abs(mx - r.x) < threshold && Math.abs(my - r.y) < threshold) cropHandle = 'tl';
@@ -515,78 +598,85 @@ cropCanvas.addEventListener('mousedown', (e) => {
   else if (Math.abs(mx - (r.x + r.w)) < threshold && Math.abs(my - (r.y + r.h)) < threshold) cropHandle = 'br';
   else if (mx > r.x && mx < r.x + r.w && my > r.y && my < r.y + r.h) cropHandle = 'move';
   else {
-    cropRect = { x: mx, y: my, w: 0, h: 0 };
+    // Start a new selection from this point; it can be dragged in any direction.
+    const cx = Math.max(0, Math.min(cropImg.width, mx));
+    const cy = Math.max(0, Math.min(cropImg.height, my));
+    cropRect = { x: cx, y: cy, w: 0, h: 0 };
     cropHandle = 'br';
   }
+  cropStart = { x: mx, y: my, rect: { ...cropRect } };
   cropDragging = true;
 });
 
-cropCanvas.addEventListener('mousemove', (e) => {
+// Listen on window so the drag keeps working when the pointer leaves the canvas.
+window.addEventListener('mousemove', (e) => {
   if (!cropDragging || !cropActive) return;
-  const rect = cropCanvas.getBoundingClientRect();
-  const s = cropCanvas._scale;
-  const mx = (e.clientX - rect.left) / s;
-  const my = (e.clientY - rect.top) / s;
-  const dx = mx - cropStart.x;
-  const dy = my - cropStart.y;
+  const p = cropPointer(e);
+  const dx = p.x - cropStart.x;
+  const dy = p.y - cropStart.y;
   const orig = cropStart.rect;
+  const W = cropImg.width, H = cropImg.height;
 
   if (cropHandle === 'move') {
-    cropRect.x = Math.max(0, Math.min(cropImg.width - cropRect.w, orig.x + dx));
-    cropRect.y = Math.max(0, Math.min(cropImg.height - cropRect.h, orig.y + dy));
-  } else if (cropHandle === 'br') {
-    cropRect.w = Math.max(10, orig.w + dx);
-    cropRect.h = Math.max(10, orig.h + dy);
-  } else if (cropHandle === 'tl') {
-    cropRect.x = orig.x + dx;
-    cropRect.y = orig.y + dy;
-    cropRect.w = orig.w - dx;
-    cropRect.h = orig.h - dy;
-  } else if (cropHandle === 'tr') {
-    cropRect.y = orig.y + dy;
-    cropRect.w = orig.w + dx;
-    cropRect.h = orig.h - dy;
-  } else if (cropHandle === 'bl') {
-    cropRect.x = orig.x + dx;
-    cropRect.w = orig.w - dx;
-    cropRect.h = orig.h + dy;
+    cropRect.x = Math.max(0, Math.min(W - orig.w, orig.x + dx));
+    cropRect.y = Math.max(0, Math.min(H - orig.h, orig.y + dy));
+  } else {
+    // Move only the edges this handle owns, clamp each edge to the image,
+    // then normalise so dragging past the opposite edge flips the box.
+    let l = orig.x, t = orig.y, r = orig.x + orig.w, b = orig.y + orig.h;
+    if (cropHandle.includes('l')) l += dx; else r += dx;
+    if (cropHandle.includes('t')) t += dy; else b += dy;
+    l = Math.max(0, Math.min(W, l)); r = Math.max(0, Math.min(W, r));
+    t = Math.max(0, Math.min(H, t)); b = Math.max(0, Math.min(H, b));
+    cropRect = {
+      x: Math.min(l, r), y: Math.min(t, b),
+      w: Math.abs(r - l), h: Math.abs(b - t),
+    };
   }
-  // Clamp
-  cropRect.x = Math.max(0, cropRect.x);
-  cropRect.y = Math.max(0, cropRect.y);
-  cropRect.w = Math.min(cropImg.width - cropRect.x, Math.max(10, cropRect.w));
-  cropRect.h = Math.min(cropImg.height - cropRect.y, Math.max(10, cropRect.h));
   drawCrop();
 });
 
 window.addEventListener('mouseup', () => { cropDragging = false; });
 
-document.getElementById('crop-confirm').addEventListener('click', () => {
+function applyCrop() {
+  // Integer pixel rect, at least 1×1
+  const x = Math.round(cropRect.x), y = Math.round(cropRect.y);
+  const w = Math.round(cropRect.w), h = Math.round(cropRect.h);
+  if (w < 2 || h < 2) {
+    showStatus('Crop area is too small', { error: true });
+    return;
+  }
   // Extract cropped region from work canvas (preserves wand transparency)
   const src = cropWorkCanvas || cropImg;
   const tempCanvas = document.createElement('canvas');
-  tempCanvas.width = cropRect.w;
-  tempCanvas.height = cropRect.h;
-  const tCtx = tempCanvas.getContext('2d');
-  tCtx.drawImage(src, cropRect.x, cropRect.y, cropRect.w, cropRect.h, 0, 0, cropRect.w, cropRect.h);
+  tempCanvas.width = w;
+  tempCanvas.height = h;
+  tempCanvas.getContext('2d').drawImage(src, x, y, w, h, 0, 0, w, h);
 
+  if (placingTexture) placingTexture.dispose();
   const tex = new THREE.CanvasTexture(tempCanvas);
   tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping; // needed for flipping via negative repeat
+  tex.wrapT = THREE.RepeatWrapping;
   placingTexture = tex;
   placingThumbnail = tempCanvas.toDataURL('image/png');
-  placingAspect = cropRect.w / cropRect.h;
-  cropOverlay.classList.add('hidden');
-  controls.enabled = true;
-  showStatus('Click on controller to place decal');
-});
+  placingAspect = w / h;
+  closeCropUI();
+  document.body.classList.add('placing');
+  showStatus('Click on the controller to place the decal — Esc to cancel', { sticky: true });
+}
 
-document.getElementById('crop-cancel').addEventListener('click', () => {
-  cropOverlay.classList.add('hidden');
-  controls.enabled = true;
+function cancelPlacing() {
+  if (placingTexture) placingTexture.dispose();
   placingTexture = null;
-  cropWorkCanvas = null;
-  cropWorkCtx = null;
-});
+  placingThumbnail = null;
+  placingAspect = 1;
+  document.body.classList.remove('placing');
+  clearSticky();
+}
+
+document.getElementById('crop-confirm').addEventListener('click', applyCrop);
+document.getElementById('crop-cancel').addEventListener('click', closeCropUI);
 
 // ═══════════════════════════════════════════════
 // DECALS
@@ -596,12 +686,22 @@ let placingThumbnail = null;
 let placingAspect = 1;
 let decals = [];
 let selectedDecal = null;
+let decalCounter = 0; // for stable names ("Decal 3" stays "Decal 3")
 const raycaster = new THREE.Raycaster();
 const mouse = new THREE.Vector2();
+const DECAL_OFFSET = 0.0003;
+const selectionOutline = new THREE.LineSegments(
+  new THREE.BufferGeometry(),
+  new THREE.LineBasicMaterial({ color: 0x508cff })
+);
+selectionOutline.renderOrder = 10000;
+selectionOutline.visible = false;
+scene.add(selectionOutline);
 
 function getMouseNDC(e) {
-  mouse.x = (e.clientX / window.innerWidth) * 2 - 1;
-  mouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
+  const rect = canvas.getBoundingClientRect();
+  mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+  mouse.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
 }
 
 function raycastController(e) {
@@ -609,146 +709,244 @@ function raycastController(e) {
   getMouseNDC(e);
   raycaster.setFromCamera(mouse, camera);
   const hits = raycaster.intersectObjects(controllerMeshes, false);
-  if (hits.length > 0) {
-    controllerMesh = hits[0].object;
-    return hits[0];
+  if (hits.length === 0) return null;
+  hits[0].worldNormal = hitNormal(hits[0], raycaster.ray.direction);
+  return hits[0];
+}
+
+// World-space surface normal at a raycast hit (normal matrix handles non-uniform
+// scale). The face normal comes from triangle winding, which is inverted on
+// mirrored (negative-scale) or inside-out parts, so always turn it towards the
+// viewer; otherwise the decal projects from inside the part.
+function hitNormal(hit, rayDir) {
+  const nm = new THREE.Matrix3().getNormalMatrix(hit.object.matrixWorld);
+  const n = hit.face.normal.clone().applyMatrix3(nm).normalize();
+  if (n.dot(rayDir) > 0) n.negate();
+  return n;
+}
+
+// The visible decal under the cursor, ignoring decals hidden behind the
+// controller (e.g. on the far side) and preferring the top layer.
+function pickDecal(e) {
+  const candidates = decals.filter(d => d.visible);
+  if (candidates.length === 0) return null;
+  getMouseNDC(e);
+  raycaster.setFromCamera(mouse, camera);
+  const surface = raycaster.intersectObjects(controllerMeshes, false)[0];
+  const limit = surface ? surface.distance + 0.002 : Infinity;
+  let best = null;
+  for (const d of candidates) {
+    const hit = raycaster.intersectObject(d.mesh, false)[0];
+    if (!hit || hit.distance > limit) continue;
+    if (!best || (d.layer || 0) > (best.layer || 0)) best = d;
   }
-  return null;
+  return best;
+}
+
+function decalOrientation(position, normal, rotation) {
+  const dummy = new THREE.Object3D();
+  dummy.position.copy(position);
+  // lookAt() is undefined when the normal is parallel to "up" (top/bottom
+  // faces), which makes the decal spin. Use the axis pointing away from the
+  // front there, which matches the orientation just off-vertical and keeps the
+  // image upright when seen from the front.
+  if (Math.abs(normal.y) > 0.99) dummy.up.set(0, 0, -Math.sign(normal.y));
+  dummy.lookAt(position.clone().add(normal));
+  const orient = new THREE.Euler().copy(dummy.rotation);
+  orient.z += rotation;
+  return orient;
+}
+
+function buildDecalGeometry(decal) {
+  const orient = decalOrientation(decal.position, decal.normal, decal.rotation);
+  decal.orient = orient;
+  const a = decal.aspect;
+  const sW = a >= 1 ? decal.size : decal.size * a;
+  const sH = a >= 1 ? decal.size / a : decal.size;
+  // Project onto the mesh the decal sits on (not whichever mesh was clicked last).
+  const geom = new DecalGeometry(decal.hit.object, decal.position, orient, new THREE.Vector3(sW, sH, decal.size));
+
+  // DecalGeometry projects through the whole box, so big decals also land on
+  // surfaces facing away (the far side of thin parts). Keep only triangles
+  // facing the projector, and nudge them outward to prevent z-fighting.
+  const pos = geom.getAttribute('position');
+  const nrm = geom.getAttribute('normal');
+  const uv = geom.getAttribute('uv');
+  const outP = [], outN = [], outU = [];
+  const n = new THREE.Vector3();
+  for (let i = 0; i < pos.count; i += 3) {
+    n.set(0, 0, 0);
+    for (let k = 0; k < 3; k++) n.x += nrm.getX(i + k), n.y += nrm.getY(i + k), n.z += nrm.getZ(i + k);
+    if (n.dot(decal.normal) <= 0) continue;
+    for (let k = 0; k < 3; k++) {
+      const j = i + k;
+      outP.push(
+        pos.getX(j) + nrm.getX(j) * DECAL_OFFSET,
+        pos.getY(j) + nrm.getY(j) * DECAL_OFFSET,
+        pos.getZ(j) + nrm.getZ(j) * DECAL_OFFSET
+      );
+      outN.push(nrm.getX(j), nrm.getY(j), nrm.getZ(j));
+      outU.push(uv.getX(j), uv.getY(j));
+    }
+  }
+  geom.dispose();
+  const out = new THREE.BufferGeometry();
+  out.setAttribute('position', new THREE.Float32BufferAttribute(outP, 3));
+  out.setAttribute('normal', new THREE.Float32BufferAttribute(outN, 3));
+  out.setAttribute('uv', new THREE.Float32BufferAttribute(outU, 2));
+  return out;
+}
+
+function applyFlip(decal) {
+  const t = decal.texture;
+  t.repeat.set(decal.flipH ? -1 : 1, decal.flipV ? -1 : 1);
+  t.offset.set(decal.flipH ? 1 : 0, decal.flipV ? 1 : 0);
+}
+
+function topLayer() {
+  return decals.reduce((m, d) => Math.max(m, d.layer || 0), -1);
 }
 
 function placeDecal(hit, texture, size = 0.04, rotation = 0, aspect = 1) {
-  const position = hit.point.clone();
-  const normal = hit.face.normal.clone();
-  // Transform normal to world space
-  normal.transformDirection(controllerMesh.matrixWorld);
-  const orient = new THREE.Euler();
-
-  // Build orientation from normal
-  const lookAt = position.clone().add(normal);
-  const dummy = new THREE.Object3D();
-  dummy.position.copy(position);
-  dummy.lookAt(lookAt);
-  orient.copy(dummy.rotation);
-  orient.z += rotation;
-
-  // Preserve aspect ratio: width = size * aspect, height = size
-  const sW = aspect >= 1 ? size : size * aspect;
-  const sH = aspect >= 1 ? size / aspect : size;
-  const decalSize = new THREE.Vector3(sW, sH, size);
-  const decalGeom = new DecalGeometry(controllerMesh, position, orient, decalSize);
-  // Nudge decal vertices outward along their normals to prevent z-fighting
-  const posAttr = decalGeom.getAttribute('position');
-  const normAttr = decalGeom.getAttribute('normal');
-  const offset = 0.0003;
-  for (let i = 0; i < posAttr.count; i++) {
-    posAttr.setXYZ(i,
-      posAttr.getX(i) + normAttr.getX(i) * offset,
-      posAttr.getY(i) + normAttr.getY(i) * offset,
-      posAttr.getZ(i) + normAttr.getZ(i) * offset
-    );
-  }
-  posAttr.needsUpdate = true;
-  const decalMat = new THREE.MeshStandardMaterial({
+  const decal = {
+    id: ++decalCounter,
+    position: hit.point.clone(),
+    normal: hit.worldNormal.clone(),
+    size, rotation, texture, hit,
+    flipH: false, flipV: false, aspect,
+    layer: topLayer() + 1, // new decals go on top
+    visible: true,
+    thumbnail: placingThumbnail,
+  };
+  // One material + texture per decal for its whole life; rebuilds only swap geometry.
+  const material = new THREE.MeshStandardMaterial({
     map: texture,
     transparent: true,
     depthTest: true,
     depthWrite: false,
   });
-  const decalMesh = new THREE.Mesh(decalGeom, decalMat);
-  scene.add(decalMesh);
-
-  decalMesh.renderOrder = 0;
-  const decalObj = { mesh: decalMesh, position, normal, orient, size, rotation, texture, hit, flipH: false, flipV: false, aspect, layer: 0, visible: true, thumbnail: placingThumbnail };
-  decals.push(decalObj);
+  decal.mesh = new THREE.Mesh(buildDecalGeometry(decal), material);
+  decal.mesh.renderOrder = decal.layer;
+  scene.add(decal.mesh);
+  decals.push(decal);
   refreshLayersPanel();
-  return decalObj;
+  return decal;
 }
 
 function rebuildDecal(decal) {
+  decal.mesh.geometry.dispose();
+  decal.mesh.geometry = buildDecalGeometry(decal);
+  applyFlip(decal);
+  decal.mesh.renderOrder = decal.layer || 0;
+  decal.mesh.visible = decal.visible !== false;
+  if (decal === selectedDecal) updateSelectionOutline();
+}
+
+function disposeDecal(decal) {
   scene.remove(decal.mesh);
   decal.mesh.geometry.dispose();
   decal.mesh.material.dispose();
+  decal.texture.dispose();
+}
 
-  const orient = new THREE.Euler();
-  const lookAt = decal.position.clone().add(decal.normal);
-  const dummy = new THREE.Object3D();
-  dummy.position.copy(decal.position);
-  dummy.lookAt(lookAt);
-  orient.copy(dummy.rotation);
-  orient.z += decal.rotation;
-  decal.orient = orient;
+function removeDecal(decal) {
+  disposeDecal(decal);
+  decals = decals.filter(d => d !== decal);
+  if (selectedDecal === decal) selectDecal(null);
+  refreshLayersPanel();
+}
 
-  const a = decal.aspect;
-  const sW = a >= 1 ? decal.size : decal.size * a;
-  const sH = a >= 1 ? decal.size / a : decal.size;
-  const decalSize = new THREE.Vector3(sW, sH, decal.size);
-  const decalGeom = new DecalGeometry(controllerMesh, decal.position, orient, decalSize);
-  const posAttr = decalGeom.getAttribute('position');
-  const normAttr = decalGeom.getAttribute('normal');
-  const offset = 0.0003;
-  for (let i = 0; i < posAttr.count; i++) {
-    posAttr.setXYZ(i,
-      posAttr.getX(i) + normAttr.getX(i) * offset,
-      posAttr.getY(i) + normAttr.getY(i) * offset,
-      posAttr.getZ(i) + normAttr.getZ(i) * offset
-    );
+function clearAllDecals() {
+  decals.forEach(disposeDecal);
+  decals = [];
+  selectDecal(null);
+  refreshLayersPanel();
+}
+
+function updateSelectionOutline() {
+  selectionOutline.geometry.dispose();
+  if (!selectedDecal || selectedDecal.visible === false) {
+    selectionOutline.visible = false;
+    selectionOutline.geometry = new THREE.BufferGeometry();
+    return;
   }
-  posAttr.needsUpdate = true;
-  const flippedTex = decal.texture.clone();
-  flippedTex.needsUpdate = true;
-  flippedTex.repeat.set(decal.flipH ? -1 : 1, decal.flipV ? -1 : 1);
-  flippedTex.offset.set(decal.flipH ? 1 : 0, decal.flipV ? 1 : 0);
-  flippedTex.wrapS = THREE.RepeatWrapping;
-  flippedTex.wrapT = THREE.RepeatWrapping;
-  const decalMat = new THREE.MeshStandardMaterial({
-    map: flippedTex,
-    transparent: true,
-    depthTest: true,
-    depthWrite: false,
+  // Boundary edges plus sharp creases of the decal patch.
+  selectionOutline.geometry = new THREE.EdgesGeometry(selectedDecal.mesh.geometry, 30);
+  selectionOutline.visible = true;
+}
+
+function selectDecal(decal) {
+  selectedDecal = decal;
+  updateSelectionOutline();
+}
+
+function setLayersFromOrder(order) {
+  // order: top of list first; reassign unique contiguous layers
+  order.forEach((d, i) => {
+    d.layer = order.length - 1 - i;
+    d.mesh.renderOrder = d.layer;
   });
-  decal.mesh = new THREE.Mesh(decalGeom, decalMat);
-  decal.mesh.renderOrder = decal.layer || 0;
-  scene.add(decal.mesh);
+}
+
+function moveSelectedLayer(direction) { // +1 = up (towards top), -1 = down
+  const order = [...decals].sort((a, b) => (b.layer || 0) - (a.layer || 0));
+  const idx = order.indexOf(selectedDecal);
+  const newIdx = idx - direction;
+  if (newIdx < 0 || newIdx >= order.length) return;
+  order.splice(idx, 1);
+  order.splice(newIdx, 0, selectedDecal);
+  setLayersFromOrder(order);
+  refreshLayersPanel();
+  showStatus(`Decal ${selectedDecal.id}: layer ${order.length - newIdx} of ${order.length}`);
 }
 
 // ─── Click handling ───
 let isDraggingDecal = false;
 let mouseDownPos = { x: 0, y: 0 };
+let pendingDragHit = null;
+let dragFrame = 0;
 
 canvas.addEventListener('mousedown', (e) => {
   mouseDownPos = { x: e.clientX, y: e.clientY };
   if (e.button !== 0) return;
 
-  // Check if clicking a decal to drag
-  if (selectedDecal && !placingTexture) {
-    getMouseNDC(e);
-    raycaster.setFromCamera(mouse, camera);
-    const hits = raycaster.intersectObject(selectedDecal.mesh, false);
-    if (hits.length > 0) {
-      isDraggingDecal = true;
-      controls.enabled = false;
-      return;
-    }
+  // Start dragging the selected decal if it's what's under the cursor
+  if (selectedDecal && !placingTexture && pickDecal(e) === selectedDecal) {
+    isDraggingDecal = true;
+    controls.enabled = false;
   }
 });
 
 canvas.addEventListener('mousemove', (e) => {
   if (!isDraggingDecal || !selectedDecal) return;
   const hit = raycastController(e);
-  if (hit) {
-    selectedDecal.position.copy(hit.point);
-    selectedDecal.normal.copy(hit.face.normal).transformDirection(controllerMesh.matrixWorld);
-    selectedDecal.hit = hit;
+  if (!hit) return;
+  // Rebuilding a decal re-projects it against the whole mesh, so do it at
+  // most once per frame instead of on every mouse event.
+  pendingDragHit = hit;
+  if (dragFrame) return;
+  dragFrame = requestAnimationFrame(() => {
+    dragFrame = 0;
+    if (!pendingDragHit || !selectedDecal) return;
+    selectedDecal.position.copy(pendingDragHit.point);
+    selectedDecal.normal.copy(pendingDragHit.worldNormal);
+    selectedDecal.hit = pendingDragHit;
+    pendingDragHit = null;
     rebuildDecal(selectedDecal);
-  }
+  });
 });
 
+function endDecalDrag() {
+  if (!isDraggingDecal) return false;
+  isDraggingDecal = false;
+  controls.enabled = true;
+  return true;
+}
+// Catch releases outside the canvas too, so the drag can't get stuck.
+window.addEventListener('mouseup', (e) => { if (e.target !== canvas) endDecalDrag(); });
+
 canvas.addEventListener('mouseup', (e) => {
-  if (isDraggingDecal) {
-    isDraggingDecal = false;
-    controls.enabled = true;
-    return;
-  }
+  if (endDecalDrag()) return;
 
   // Only act on clicks (not drags)
   const dist = Math.hypot(e.clientX - mouseDownPos.x, e.clientY - mouseDownPos.y);
@@ -760,30 +958,20 @@ canvas.addEventListener('mouseup', (e) => {
     const hit = raycastController(e);
     if (hit) {
       const decal = placeDecal(hit, placingTexture, 0.04, 0, placingAspect);
-      selectedDecal = decal;
-      placingTexture = null;
-      placingThumbnail = null;
-      placingAspect = 1;
+      placingTexture = null; // now owned by the decal
+      cancelPlacing();
+      selectDecal(decal);
       refreshLayersPanel();
-      showStatus('Decal placed! Ctrl+Scroll resize, R rotate, H/V flip, Del remove');
+      showStatus('Decal placed! Ctrl+Scroll resize, R/E rotate, H/V flip, Del remove');
     }
     return;
   }
 
   // Select/deselect existing decal
-  getMouseNDC(e);
-  raycaster.setFromCamera(mouse, camera);
-  for (const d of decals) {
-    const hits = raycaster.intersectObject(d.mesh, false);
-    if (hits.length > 0) {
-      selectedDecal = d;
-      refreshLayersPanel();
-      showStatus('Decal selected — drag to move, Ctrl+Scroll resize, R/H/V/Del');
-      return;
-    }
-  }
-  selectedDecal = null;
+  const picked = pickDecal(e);
+  selectDecal(picked);
   refreshLayersPanel();
+  if (picked) showStatus(`Decal ${picked.id} selected — drag to move, Ctrl+Scroll resize, R/E/H/V/Del`);
 });
 
 // ─── Scroll to resize ───
@@ -799,70 +987,71 @@ renderer.domElement.addEventListener('wheel', (e) => {
 }, { passive: false, capture: true });
 
 // ─── Keyboard ───
+// True when a key press belongs to a text field (colour pickers, sliders and
+// buttons don't count, so shortcuts keep working after using them).
+function isTyping(e) {
+  const t = e.target;
+  if (!t) return false;
+  if (t.tagName === 'INPUT') return !['color', 'range', 'button', 'checkbox', 'radio', 'file'].includes(t.type);
+  return t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable;
+}
+
 document.addEventListener('keydown', (e) => {
-  if (!selectedDecal) return;
-  if (e.key === 'r' || e.key === 'R') {
-    selectedDecal.rotation += Math.PI / 12;
+  // Help popup: Esc / Enter close it, and nothing else reacts while it's open.
+  if (!instructions.classList.contains('hidden')) {
+    if (e.key === 'Escape' || e.key === 'Enter') { e.preventDefault(); dismissInstructions(); }
+    return;
+  }
+
+  // Crop window: its own shortcuts only.
+  if (!cropOverlay.classList.contains('hidden')) {
+    const mod = e.ctrlKey || e.metaKey;
+    if (e.key === 'Escape') { e.preventDefault(); closeCropUI(); }
+    else if (e.key === 'Enter' && !isTyping(e)) { e.preventDefault(); applyCrop(); }
+    else if (mod && e.key.toLowerCase() === 'z' && !e.shiftKey) { e.preventDefault(); wandUndo(); }
+    else if (mod && ((e.key.toLowerCase() === 'z' && e.shiftKey) || e.key.toLowerCase() === 'y')) { e.preventDefault(); wandRedo(); }
+    return;
+  }
+
+  if (e.key === 'Escape') {
+    if (placingTexture) { cancelPlacing(); showStatus('Placement cancelled'); }
+    else if (selectedDecal) { selectDecal(null); refreshLayersPanel(); }
+    return;
+  }
+
+  // Decal shortcuts: plain keys only, so Ctrl+V (paste), Ctrl+R (reload) etc.
+  // don't also flip/rotate the selected decal.
+  if (!selectedDecal || e.ctrlKey || e.metaKey || e.altKey || isTyping(e)) return;
+  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+
+  if (key === 'r' || key === 'e') {
+    selectedDecal.rotation += (key === 'r' ? 1 : -1) * Math.PI / 12;
     rebuildDecal(selectedDecal);
     showStatus('Rotated');
-  }
-  if (e.key === 'e' || e.key === 'E') {
-    selectedDecal.rotation -= Math.PI / 12;
-    rebuildDecal(selectedDecal);
-    showStatus('Rotated');
-  }
-  if (e.key === 'h' || e.key === 'H') {
-    selectedDecal.flipH = !selectedDecal.flipH;
-    rebuildDecal(selectedDecal);
-    showStatus('Flipped horizontally');
-  }
-  if (e.key === 'v' || e.key === 'V') {
-    selectedDecal.flipV = !selectedDecal.flipV;
-    rebuildDecal(selectedDecal);
-    showStatus('Flipped vertically');
-  }
-  if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+  } else if (key === 'h' || key === 'v') {
+    if (key === 'h') selectedDecal.flipH = !selectedDecal.flipH;
+    else selectedDecal.flipV = !selectedDecal.flipV;
+    applyFlip(selectedDecal);
+    refreshLayersPanel();
+    showStatus(key === 'h' ? 'Flipped horizontally' : 'Flipped vertically');
+  } else if (key === 'ArrowUp' || key === ']') {
     e.preventDefault();
-    const order = [...decals].sort((a, b) => (b.layer || 0) - (a.layer || 0));
-    const idx = order.indexOf(selectedDecal);
-    const newIdx = e.key === 'ArrowUp' ? idx - 1 : idx + 1;
-    if (newIdx < 0 || newIdx >= order.length) return;
-    order.splice(idx, 1);
-    order.splice(newIdx, 0, selectedDecal);
-    order.forEach((d, i) => {
-      d.layer = order.length - 1 - i;
-      d.mesh.renderOrder = d.layer;
-    });
-    refreshLayersPanel();
-    showStatus('Layer: ' + selectedDecal.layer);
-  }
-  if (e.key === ']') {
-    selectedDecal.layer = (selectedDecal.layer || 0) + 1;
-    selectedDecal.mesh.renderOrder = selectedDecal.layer;
-    refreshLayersPanel();
-    showStatus('Layer: ' + selectedDecal.layer);
-  }
-  if (e.key === '[') {
-    selectedDecal.layer = Math.max(0, (selectedDecal.layer || 0) - 1);
-    selectedDecal.mesh.renderOrder = selectedDecal.layer;
-    refreshLayersPanel();
-    showStatus('Layer: ' + selectedDecal.layer);
-  }
-  if (e.key === 'Delete' || e.key === 'Backspace') {
-    scene.remove(selectedDecal.mesh);
-    selectedDecal.mesh.geometry.dispose();
-    selectedDecal.mesh.material.dispose();
-    decals = decals.filter(d => d !== selectedDecal);
-    selectedDecal = null;
-    refreshLayersPanel();
-    showStatus('Decal removed');
+    moveSelectedLayer(+1);
+  } else if (key === 'ArrowDown' || key === '[') {
+    e.preventDefault();
+    moveSelectedLayer(-1);
+  } else if (key === 'Delete' || key === 'Backspace') {
+    e.preventDefault();
+    const id = selectedDecal.id;
+    removeDecal(selectedDecal);
+    showStatus(`Decal ${id} removed`);
   }
 });
 
-// ─── Import button (click on canvas when no action pending) ───
-// Double-click to open file browser
-canvas.addEventListener('dblclick', () => {
-  if (!placingTexture) fileInput.click();
+// Double-click empty space (not a decal) to open the file browser
+canvas.addEventListener('dblclick', (e) => {
+  if (placingTexture || pickDecal(e)) return;
+  fileInput.click();
 });
 
 // ═══════════════════════════════════════════════
@@ -884,36 +1073,39 @@ function refreshLayersPanel() {
     item.draggable = true;
     item.dataset.idx = idx;
 
-    // Thumbnail
+    // Thumbnail (mirrors the decal's flips)
     const thumb = document.createElement('img');
     thumb.className = 'layer-thumb';
     thumb.src = decal.thumbnail || '';
+    thumb.draggable = false;
+    thumb.style.transform = `scale(${decal.flipH ? -1 : 1}, ${decal.flipV ? -1 : 1})`;
     item.appendChild(thumb);
 
     // Name
     const name = document.createElement('span');
     name.className = 'layer-name';
-    name.textContent = 'Decal ' + (decals.indexOf(decal) + 1);
+    name.textContent = 'Decal ' + decal.id;
     item.appendChild(name);
 
     // Eye toggle
     const eye = document.createElement('button');
     eye.className = 'layer-eye' + (decal.visible === false ? ' hidden-decal' : '');
-    eye.textContent = decal.visible === false ? '\u25CC' : '\u25C9';
+    eye.textContent = decal.visible === false ? '◌' : '◉';
     eye.title = decal.visible === false ? 'Show' : 'Hide';
     eye.addEventListener('click', (e) => {
       e.stopPropagation();
       decal.visible = !decal.visible;
       decal.mesh.visible = decal.visible;
+      if (decal === selectedDecal) updateSelectionOutline();
       refreshLayersPanel();
     });
     item.appendChild(eye);
 
     // Click to select
     item.addEventListener('click', () => {
-      selectedDecal = decal;
+      selectDecal(decal);
       refreshLayersPanel();
-      showStatus('Decal ' + (decals.indexOf(decal) + 1) + ' selected — Layer ' + (decal.layer || 0));
+      showStatus(`Decal ${decal.id} selected` + (decal.visible === false ? ' (hidden)' : ''));
     });
 
     // Drag to reorder
@@ -921,17 +1113,17 @@ function refreshLayersPanel() {
       dragSrcDecal = decal;
       item.classList.add('dragging');
       e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', String(decal.id));
     });
     item.addEventListener('dragend', () => {
       item.classList.remove('dragging');
       dragSrcDecal = null;
-      // Remove all drag-over indicators
       layersList.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
     });
     item.addEventListener('dragover', (e) => {
+      if (!dragSrcDecal) return;
       e.preventDefault();
       e.dataTransfer.dropEffect = 'move';
-      // Clear others, highlight this
       layersList.querySelectorAll('.drag-over').forEach(el => el.classList.remove('drag-over'));
       if (dragSrcDecal !== decal) item.classList.add('drag-over');
     });
@@ -939,20 +1131,15 @@ function refreshLayersPanel() {
       item.classList.remove('drag-over');
     });
     item.addEventListener('drop', (e) => {
+      if (!dragSrcDecal) return;
       e.preventDefault();
       item.classList.remove('drag-over');
-      if (!dragSrcDecal || dragSrcDecal === decal) return;
-      // Reorder: move dragged decal to the dropped position in sorted order,
-      // then reassign layers top-down so they get unique contiguous values.
+      if (dragSrcDecal === decal) return;
+      // Move dragged decal to the dropped position in sorted order
       const order = [...decals].sort((a, b) => (b.layer || 0) - (a.layer || 0));
       order.splice(order.indexOf(dragSrcDecal), 1);
-      const dropIdx = order.indexOf(decal);
-      order.splice(dropIdx, 0, dragSrcDecal);
-      // Reassign layers: top of list = highest layer
-      order.forEach((d, i) => {
-        d.layer = order.length - 1 - i;
-        d.mesh.renderOrder = d.layer;
-      });
+      order.splice(order.indexOf(decal), 0, dragSrcDecal);
+      setLayersFromOrder(order);
       refreshLayersPanel();
     });
 
@@ -1002,24 +1189,26 @@ function fitRendererToAspect(offscreen, w, h, maxDim) {
   offscreen.setSize(Math.max(rw, 1), Math.max(rh, 1));
 }
 
+let exporting = false;
+const exportBtn = document.getElementById('btn-export');
+
 async function exportPNGs() {
+  if (exporting) return;
   if (controllerMeshes.length === 0) {
-    showStatus('No model loaded');
+    showStatus('No model loaded', { error: true });
     return;
   }
+  exporting = true;
+  exportBtn.disabled = true;
+  showStatus('Exporting ZIP…', { sticky: true });
+  await nextPaint(); // let the message show before the heavy rendering starts
 
-  showStatus('Exporting ZIP…');
   const zip = new JSZip();
   const imgFolder = zip.folder('controller-export');
 
-  // Helper: render to data URL and add to zip
-  function addRender(renderer, scene, cam, filename) {
-    renderer.render(scene, cam);
-    const dataURL = renderer.domElement.toDataURL('image/png');
-    imgFolder.file(filename, dataURLtoBlob(dataURL));
-  }
-
-  // 1. Viewport screenshot
+  // 1. Viewport screenshot (without the selection outline)
+  const outlineWas = selectionOutline.visible;
+  selectionOutline.visible = false;
   renderer.render(scene, camera);
   imgFolder.file('controller-viewport.png', dataURLtoBlob(renderer.domElement.toDataURL('image/png')));
 
@@ -1028,13 +1217,16 @@ async function exportPNGs() {
   offscreen.toneMapping = renderer.toneMapping;
   offscreen.toneMappingExposure = renderer.toneMappingExposure;
 
+  function addRender(cam, filename) {
+    offscreen.render(scene, cam);
+    imgFolder.file(filename, dataURLtoBlob(offscreen.domElement.toDataURL('image/png')));
+  }
+
   // Save visibility state
   const savedVisibility = new Map();
   controllerMeshes.forEach(m => { savedVisibility.set(m, m.visible); });
   decals.forEach(d => { savedVisibility.set(d.mesh, d.mesh.visible); });
   const savedBackground = scene.background;
-
-  // Save original lights for restoration
   const savedAmbientIntensity = ambientLight.intensity;
   const savedDirIntensity = dirLight.intensity;
   const savedDirPos = dirLight.position.clone();
@@ -1068,8 +1260,6 @@ async function exportPNGs() {
     dirLight.intensity = 0.3;
   }
 
-  // ── Per-section flat 2D orthographic renders (front, back, top, bottom, left, right) ──
-  // These are the main deliverable: isolated, flat, color-accurate section PNGs
   const sectionOrthoViews = [
     { suffix: 'front',  dir: new THREE.Vector3(0, 0, 1),  up: new THREE.Vector3(0, 1, 0) },
     { suffix: 'back',   dir: new THREE.Vector3(0, 0, -1), up: new THREE.Vector3(0, 1, 0) },
@@ -1079,59 +1269,69 @@ async function exportPNGs() {
     { suffix: 'right',  dir: new THREE.Vector3(1, 0, 0),  up: new THREE.Vector3(0, 1, 0) },
   ];
 
-  setFlatLighting();
+  try {
+    const sections = Object.entries(sectionMap).filter(([, mat]) => matMeshMap[mat]?.length);
+    let n = 0;
+    for (const [label, matName] of sections) {
+      showStatus(`Exporting ${label} (${++n}/${sections.length})…`, { sticky: true });
+      await nextPaint();
+      const sectionMeshes = matMeshMap[matName];
+      hideAll();
+      setFlatLighting();
+      showSectionMeshes(sectionMeshes);
 
-  for (const [label, matName] of Object.entries(sectionMap)) {
-    const sectionMeshes = matMeshMap[matName];
-    if (!sectionMeshes || sectionMeshes.length === 0) continue;
+      const bbox = new THREE.Box3();
+      sectionMeshes.forEach(m => bbox.expandByObject(m));
+      const safeName = label.toLowerCase().replace(/\s+/g, '-');
 
-    hideAll();
-    showSectionMeshes(sectionMeshes);
-
-    const bbox = new THREE.Box3();
-    sectionMeshes.forEach(m => bbox.expandByObject(m));
-
-    const safeName = label.toLowerCase().replace(/\s+/g, '-');
-
-    for (const view of sectionOrthoViews) {
-      const { cam, w, h } = makeOrthoCamera(bbox, view.dir, view.up);
-      fitRendererToAspect(offscreen, w, h, 1024);
-      addRender(offscreen, scene, cam, `sections/${safeName}-${view.suffix}.png`);
+      for (const view of sectionOrthoViews) {
+        const { cam, w, h } = makeOrthoCamera(bbox, view.dir, view.up);
+        fitRendererToAspect(offscreen, w, h, 1024);
+        addRender(cam, `sections/${safeName}-${view.suffix}.png`);
+      }
+      restoreAll(); // keep the live view intact between frames
     }
+
+    // ── Full controller orthographic views (6 directions) ──
+    showStatus('Exporting full views…', { sticky: true });
+    await nextPaint();
+    scene.background = null;
+    setFlatLighting();
+    const fullBbox = new THREE.Box3();
+    controllerMeshes.forEach(m => { if (m.visible) fullBbox.expandByObject(m); });
+    for (const view of sectionOrthoViews) {
+      const { cam, w, h } = makeOrthoCamera(fullBbox, view.dir, view.up);
+      fitRendererToAspect(offscreen, w, h, 1024);
+      addRender(cam, `ortho/controller-${view.suffix}.png`);
+    }
+    restoreAll();
+
+    showStatus('Compressing ZIP…', { sticky: true });
+    const blob = await zip.generateAsync({ type: 'blob' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'controller-export.zip';
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    clearSticky();
+    showStatus('Export complete — ZIP downloaded');
+  } catch (err) {
+    console.error(err);
+    clearSticky();
+    showStatus('Export failed: ' + err.message, { error: true });
+  } finally {
+    restoreAll();
+    selectionOutline.visible = outlineWas;
+    // dispose() alone keeps the WebGL context alive; browsers allow ~16, and
+    // when the limit is hit the oldest (the main view) is the one dropped.
+    offscreen.dispose();
+    offscreen.forceContextLoss();
+    exporting = false;
+    exportBtn.disabled = false;
   }
-
-  // ── Full controller orthographic views (6 directions) ──
-  restoreAll();
-  scene.background = null;
-  setFlatLighting();
-
-  const fullBbox = new THREE.Box3();
-  controllerMeshes.forEach(m => { if (m.visible) fullBbox.expandByObject(m); });
-
-  for (const view of sectionOrthoViews) {
-    const { cam, w, h } = makeOrthoCamera(fullBbox, view.dir, view.up);
-    fitRendererToAspect(offscreen, w, h, 1024);
-    addRender(offscreen, scene, cam, `ortho/controller-${view.suffix}.png`);
-  }
-
-  // Restore everything
-  restoreAll();
-  offscreen.dispose();
-
-  // Generate and download ZIP
-  showStatus('Compressing ZIP…');
-  const blob = await zip.generateAsync({ type: 'blob' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'controller-export.zip';
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  URL.revokeObjectURL(url);
-  showStatus('Export complete — ZIP downloaded');
 }
 
-document.getElementById('btn-export').addEventListener('click', exportPNGs);
-
-showStatus('Loading model…');
+exportBtn.addEventListener('click', exportPNGs);

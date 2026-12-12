@@ -10,13 +10,13 @@
   <div id="viewport">
     <canvas id="canvas"></canvas>
     <div id="dropzone">
-      <div id="dropzone-text">Drop image here<br><small>or click to browse · Ctrl+V to paste</small></div>
-      <input type="file" id="file-input" accept="image/*" hidden>
+      <div id="dropzone-text">Drop to import<br><small>images become decals · .glb files replace the model</small></div>
+      <input type="file" id="file-input" accept="image/*,.glb,.gltf" hidden>
     </div>
   </div>
 
   <div id="sidebar">
-    <div id="sidebar-toggle">◀ Colors</div>
+    <div id="sidebar-toggle">▶ Colors &amp; Layers</div>
     <div id="sidebar-content">
       <h3>Section Colors</h3>
       <div id="color-inputs"></div>
@@ -27,10 +27,12 @@
   </div>
 
   <div id="toolbar">
+    <button id="btn-import" title="Import image (or .glb model)">📂</button>
     <button id="btn-light" title="Toggle light">💡</button>
     <button id="btn-reset" title="Reset view">🔄</button>
     <button id="btn-clear" title="Clear decals">🗑️</button>
-    <button id="btn-export" title="Export PNGs">📷</button>
+    <button id="btn-export" title="Export PNGs (ZIP)">📷</button>
+    <button id="btn-help" title="Controls">❔</button>
   </div>
 
   <div id="crop-overlay" class="hidden">
@@ -41,26 +43,28 @@
       <label id="crop-tolerance-label" class="hidden">
         Tolerance <input type="range" id="crop-tolerance" min="0" max="100" value="30"><span id="crop-tolerance-val">30</span>
       </label>
-      <button id="crop-confirm">✓ Apply</button>
-      <button id="crop-cancel">✕ Cancel</button>
+      <button id="crop-confirm" title="Enter">✓ Apply</button>
+      <button id="crop-cancel" title="Esc">✕ Cancel</button>
     </div>
   </div>
 
   <div id="instructions">
     <h2>DualSense 3D Customizer</h2>
     <ul>
-      <li><b>Rotate:</b> Left-click drag</li>
+      <li><b>Rotate view:</b> Left-click drag</li>
       <li><b>Zoom:</b> Scroll wheel</li>
       <li><b>Pan:</b> Right-click drag</li>
-      <li><b>Import image:</b> Drag &amp; drop, click viewport, or Ctrl+V</li>
-      <li><b>Place decal:</b> Click on controller after cropping</li>
-      <li><b>Select decal:</b> Click on it</li>
-      <li><b>Move decal:</b> Drag selected decal</li>
+      <li><b>Import image:</b> 📂 button, drag &amp; drop, Ctrl+V, or double-click empty space</li>
+      <li><b>Crop window:</b> ✂ crop, 🪄 remove background (Ctrl+Z / Ctrl+Y), Enter apply, Esc cancel</li>
+      <li><b>Place decal:</b> Click on the controller after applying (Esc cancels)</li>
+      <li><b>Select decal:</b> Click it, or click it in the side panel (Esc deselects)</li>
+      <li><b>Move decal:</b> Drag the selected decal</li>
       <li><b>Resize:</b> Ctrl + Scroll</li>
       <li><b>Rotate:</b> R / E (opposite)</li>
       <li><b>Flip:</b> H (horizontal) / V (vertical)</li>
+      <li><b>Layer up/down:</b> ↑ / ↓ or ] / [ (or drag in the side panel)</li>
       <li><b>Delete:</b> Delete / Backspace</li>
-      <li><b>Layer up/down:</b> ] / [</li>
+      <li><b>Load a different model:</b> drop a .glb file</li>
     </ul>
     <button id="btn-dismiss">Got it</button>
   </div>
