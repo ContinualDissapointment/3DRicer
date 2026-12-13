@@ -23,17 +23,18 @@ A single-page Three.js app for placing custom image decals on a 3D PS5 DualSense
 | Rotate view | Left-click drag |
 | Zoom | Scroll wheel |
 | Pan | Right-click drag |
-| Import image | Drag & drop, Ctrl+V, or double-click |
-| Place decal | Click on controller (after importing) |
-| Select decal | Click on it |
+| Import image | 📂 button, drag & drop, Ctrl+V, or double-click empty space |
+| Crop / remove background | ✂ Crop, 🪄 wand (Ctrl+Z / Ctrl+Y undo/redo), Enter apply, Esc cancel |
+| Place decal | Click on controller after applying (Esc cancels) |
+| Select decal | Click it (or in the side panel); Esc deselects |
 | Move decal | Drag selected decal |
 | Resize decal | Ctrl + Scroll |
 | Rotate decal | R / E (opposite direction) |
 | Flip decal | H (horizontal) / V (vertical) |
 | Delete decal | Delete / Backspace |
-| Move selected decal up in layer order | Keyboard up|
-| Move selected decal down in layer order | Keyboard down |
-
+| Move selected decal up / down in layer order | ↑ / ↓ or ] / [ (or drag in the side panel) |
+| Load a different model | Drop a `.glb` (or self-contained `.gltf`) file |
+| Show controls again | ❔ button |
 
 ## Features
 
@@ -44,6 +45,8 @@ A single-page Three.js app for placing custom image decals on a 3D PS5 DualSense
 - Multiple decals with move, resize, rotate, flip, and delete
 - Preserves image aspect ratio
 - Toggleable lighting
+- Selected decal is outlined in the 3D view
+- Warns before leaving the page with unsaved decals
 - Dark theme UI
 - Layer order and visibility panel
 - Modify the color of each section of the controllers model imported
