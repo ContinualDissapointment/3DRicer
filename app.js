@@ -247,12 +247,12 @@ window.addEventListener('beforeunload', (e) => {
 });
 
 // ─── Instructions ───
+// (Initial visibility and the "Got it" button are handled by the inline script
+// in index.html, so they work before this module has loaded.)
 function dismissInstructions() {
   instructions.classList.add('hidden');
   localStorage.setItem('3dricer-visited', '1');
 }
-instructions.classList.toggle('hidden', !!localStorage.getItem('3dricer-visited'));
-document.getElementById('btn-dismiss').addEventListener('click', dismissInstructions);
 document.getElementById('btn-help').addEventListener('click', () => instructions.classList.remove('hidden'));
 
 // ═══════════════════════════════════════════════
@@ -1335,3 +1335,7 @@ async function exportPNGs() {
 }
 
 exportBtn.addEventListener('click', exportPNGs);
+
+// Startup finished: hide the loading notice (see the inline script in index.html).
+window.__ricerReady = true;
+document.getElementById('boot')?.remove();

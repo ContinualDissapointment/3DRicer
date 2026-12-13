@@ -240,3 +240,17 @@ body {
 
 /* Placing a decal */
 body.placing #canvas { cursor: copy; }
+
+/* Startup notice (shown until the 3D engine has loaded) */
+#boot {
+  position: fixed; left: 50%; top: 50%;
+  transform: translate(-50%, -50%);
+  color: #888; font-size: 0.95rem;
+  max-width: 80vw; text-align: center;
+  z-index: 1;
+}
+#boot.error {
+  color: #ff8a8a; background: #2a1a1a;
+  border: 1px solid #633; border-radius: 8px;
+  padding: 12px 18px; z-index: 300;
+}

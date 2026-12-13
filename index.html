@@ -69,6 +69,40 @@
     <button id="btn-dismiss">Got it</button>
   </div>
 
+  <div id="boot">Loading 3D engine…</div>
+
+  <script>
+    // Runs before the 3D app, which has to download Three.js from the CDN first.
+    // Keeps the help popup working meanwhile, and shows load/start errors
+    // (blocked CDN, WebGL unavailable, ...) instead of leaving a dead page.
+    (function () {
+      var ins = document.getElementById('instructions');
+      var boot = document.getElementById('boot');
+      if (localStorage.getItem('3dricer-visited')) ins.classList.add('hidden');
+      document.getElementById('btn-dismiss').addEventListener('click', function () {
+        ins.classList.add('hidden');
+        localStorage.setItem('3dricer-visited', '1');
+      });
+      function fail(msg) {
+        boot.textContent = msg;
+        boot.classList.add('error');
+      }
+      // Capture phase also sees failed <script> loads, which don't bubble.
+      window.addEventListener('error', function (e) {
+        if (window.__ricerReady) return;
+        if (e.message) fail("Couldn't start: " + e.message);
+        else if (e.target && e.target.src) {
+          // A module's error event also covers its imports (Three.js from the CDN).
+          fail("Couldn't load " + e.target.src.split('/').pop() + ' or the Three.js files it needs from cdn.jsdelivr.net (blocked by an extension or offline?)');
+        }
+      }, true);
+      setTimeout(function () {
+        if (!window.__ricerReady && !boot.classList.contains('error')) {
+          fail('Still waiting for the 3D engine from cdn.jsdelivr.net. If this persists, check the browser console (F12).');
+        }
+      }, 20000);
+    })();
+  </script>
   <script src="https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js"></script>
   <script type="importmap">
   {
